@@ -1,15 +1,31 @@
 const { db } = require('../config/firebase');
+const { isValidFaculty, isValidProgram, scopeForUser } = require('../utils/scope');
 
-// PL creates module with code, name, venue, scheduledTime
 exports.createCourse = async (req, res) => {
   try {
-    const { courseCode, courseName, venue, scheduledTime, stream, lecturerId, lecturerName, totalStudents } = req.body;
-    if (!courseCode || !courseName) return res.status(400).json({ message: 'courseCode and courseName required' });
+    const {
+      courseCode, courseName, venue, scheduledTime,
+      stream, faculty, program,
+      lecturerId, lecturerName, totalStudents,
+    } = req.body;
+
+    if (!courseCode || !courseName)
+      return res.status(400).json({ message: 'courseCode and courseName required' });
+
+    const fac = req.user.faculty || faculty;
+    const prog = req.user.program || program;
+    if (!fac || !prog)
+      return res.status(400).json({ message: 'faculty and program are required to create a module' });
+    if (!isValidFaculty(fac) || !isValidProgram(fac, prog))
+      return res.status(400).json({ message: 'Invalid faculty/program combination' });
+
     const doc = {
       courseCode, courseName,
       venue: venue || '',
       scheduledTime: scheduledTime || '',
-      stream: stream || '',
+      faculty: fac,
+      program: prog,
+      stream: prog,
       lecturerId: lecturerId || null,
       lecturerName: lecturerName || null,
       totalStudents: Number(totalStudents) || 0,
@@ -20,29 +36,99 @@ exports.createCourse = async (req, res) => {
   } catch (e) { res.status(500).json({ message: e.message }); }
 };
 
-exports.listCourses = async (_req, res) => {
+exports.listCourses = async (req, res) => {
   const snap = await db.collection('courses').get();
-  res.json(snap.docs.map(d => ({ id: d.id, ...d.data() })));
+  let items = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+  // PL/PRL/Student get scoped lists; lecturers see all (their own filtering
+  // happens elsewhere by lecturerId).
+  if (req.user && (req.user.role === 'pl' || req.user.role === 'prl' || req.user.role === 'student')) {
+    items = scopeForUser(items, req.user);
+  }
+  res.json(items);
 };
 
 exports.updateCourse = async (req, res) => {
-  await db.collection('courses').doc(req.params.id).update(req.body);
+  // Block PL from moving a course out of their faculty/program.
+  const body = { ...req.body };
+  delete body.faculty;
+  delete body.program;
+  await db.collection('courses').doc(req.params.id).update(body);
   res.json({ ok: true });
 };
 
 exports.deleteCourse = async (req, res) => {
-  await db.collection('courses').doc(req.params.id).delete();
-  res.json({ ok: true });
+  try {
+    const courseId = req.params.id;
+    const courseRef = db.collection('courses').doc(courseId);
+    const courseDoc = await courseRef.get();
+    if (!courseDoc.exists) return res.status(404).json({ message: 'Course not found' });
+
+    const c = courseDoc.data();
+    if (req.user.role === 'pl') {
+      if ((c.faculty && req.user.faculty && c.faculty !== req.user.faculty) ||
+          (c.program && req.user.program && c.program !== req.user.program)) {
+        return res.status(403).json({ message: 'Cannot delete a module outside your faculty/program' });
+      }
+    }
+
+    const [reports, attendance, ratings, enrollments, classes] = await Promise.all([
+      db.collection('reports').where('courseId', '==', courseId).get(),
+      db.collection('attendance').where('courseId', '==', courseId).get(),
+      db.collection('ratings').where('targetId', '==', courseId).get(),
+      db.collection('enrollments').where('courseId', '==', courseId).get(),
+      db.collection('classes').where('courseId', '==', courseId).get(),
+    ]);
+
+    const batch = db.batch();
+    reports.docs.forEach(d => batch.delete(d.ref));
+    attendance.docs.forEach(d => batch.delete(d.ref));
+    ratings.docs.forEach(d => batch.delete(d.ref));
+    enrollments.docs.forEach(d => batch.delete(d.ref));
+    classes.docs.forEach(d => batch.delete(d.ref));
+    batch.delete(courseRef);
+    await batch.commit();
+
+    res.json({
+      ok: true,
+      deleted: {
+        course: 1,
+        reports: reports.size,
+        attendance: attendance.size,
+        ratings: ratings.size,
+        enrollments: enrollments.size,
+        classes: classes.size,
+      },
+    });
+  } catch (e) { res.status(500).json({ message: e.message }); }
 };
 
-// Assign lecturer to a module
 exports.assignLecturer = async (req, res) => {
-  const { lecturerId, lecturerName } = req.body;
-  await db.collection('courses').doc(req.params.id).update({ lecturerId, lecturerName });
-  res.json({ ok: true });
+  try {
+    const { lecturerId, lecturerName } = req.body;
+    const courseRef = db.collection('courses').doc(req.params.id);
+    const courseDoc = await courseRef.get();
+    if (!courseDoc.exists) return res.status(404).json({ message: 'Course not found' });
+    const course = courseDoc.data();
+
+    if (lecturerId) {
+      const lec = await db.collection('users').doc(lecturerId).get();
+      if (!lec.exists || lec.data().role !== 'lecturer')
+        return res.status(400).json({ message: 'Selected user is not a lecturer' });
+      const ld = lec.data();
+      if (course.faculty && ld.faculty && ld.faculty !== course.faculty)
+        return res.status(400).json({ message: 'Lecturer is not in the same faculty as the module' });
+      if (course.program && ld.program && ld.program !== course.program)
+        return res.status(400).json({ message: 'Lecturer is not in the same program as the module' });
+    }
+
+    await courseRef.update({
+      lecturerId: lecturerId || null,
+      lecturerName: lecturerName || null,
+    });
+    res.json({ ok: true });
+  } catch (e) { res.status(500).json({ message: e.message }); }
 };
 
-// Student enrolls in any course (no faculty filter)
 exports.enroll = async (req, res) => {
   try {
     const studentId = req.user.uid;
@@ -61,13 +147,11 @@ exports.enroll = async (req, res) => {
 exports.myEnrollments = async (req, res) => {
   const snap = await db.collection('enrollments').where('studentId', '==', req.user.uid).get();
   const items = snap.docs.map(d => ({ id: d.id, ...d.data() }));
-  // join with courses
   const courses = await db.collection('courses').get();
   const map = Object.fromEntries(courses.docs.map(c => [c.id, c.data()]));
   res.json(items.map(e => ({ ...e, course: map[e.courseId] || null })));
 };
 
-// Lecturer: list students enrolled in a given course
 exports.courseStudents = async (req, res) => {
   const snap = await db.collection('enrollments').where('courseId', '==', req.params.id).get();
   res.json(snap.docs.map(d => ({ id: d.id, ...d.data() })));

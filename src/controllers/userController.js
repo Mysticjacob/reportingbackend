@@ -1,8 +1,23 @@
 const { db } = require('../config/firebase');
+const { scopeForUser } = require('../utils/scope');
 
-exports.lecturers = async (_req, res) => {
+exports.lecturers = async (req, res) => {
   const snap = await db.collection('users').where('role', '==', 'lecturer').get();
-  res.json(snap.docs.map(d => ({ id: d.id, name: d.data().name, email: d.data().email, stream: d.data().stream })));
+  let items = snap.docs.map(d => {
+    const x = d.data();
+    return {
+      id: d.id,
+      name: x.name,
+      email: x.email,
+      stream: x.stream || x.program || null,
+      faculty: x.faculty || null,
+      program: x.program || null,
+    };
+  });
+  if (req.user && (req.user.role === 'pl' || req.user.role === 'prl')) {
+    items = scopeForUser(items, req.user);
+  }
+  res.json(items);
 };
 
 exports.all = async (_req, res) => {
